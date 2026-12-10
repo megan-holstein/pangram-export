@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""pangram-export: save a Pangram AI-detection report as one HTML file with every
+segment's classification, so an agent can read the complete attribution instead
+of the 50-page PDF.
+
+Usage:
+  pangram-export <share-link-or-report-id> [-o OUTPUT] [--raw]
+
+The share link's report must be public ("anyone with the link"); Pangram's
+history API serves those without a login.
+"""
+import argparse
+import html
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+
+API = "https://web.pangram.com/api/history/{id}/"
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+
+
+def report_id(arg):
+    m = UUID_RE.search(arg)
+    if not m:
+        sys.exit(f"pangram-export: no report id found in {arg!r}")
+    return m.group(0).lower()
+
+
+def fetch(rid):
+    req = urllib.request.Request(
+        API.format(id=rid),
+        headers={"Accept": "application/json", "User-Agent": "pangram-export/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403, 404):
+            sys.exit(
+                f"pangram-export: Pangram answered {e.code} for report {rid}. "
+                "The report is likely not shared publicly: in Pangram, set its "
+                "sharing to anyone with the link, then run this again."
+            )
+        sys.exit(f"pangram-export: Pangram answered {e.code} for report {rid}")
+
+
+def fmt(v, digits=4):
+    if isinstance(v, float):
+        return f"{v:.{digits}g}"
+    if isinstance(v, (dict, list)):
+        return json.dumps(v, ensure_ascii=False)
+    return "" if v is None else str(v)
+
+
+def attr(name, value):
+    return f' {name}="{html.escape(fmt(value), quote=True)}"'
+
+
+def build_html(data, rid):
+    text = data.get("prompt") or ""
+    ov = (data.get("response") or {}).get("overall") or {}
+    windows = sorted(ov.get("windows") or [], key=lambda w: w["start_index"])
+    title = data.get("file_name") or rid
+
+    summary_keys = [
+        ("headline", ov.get("headline")),
+        ("prediction", data.get("prediction")),
+        ("prediction_short", ov.get("prediction_short")),
+        ("fraction_ai", ov.get("fraction_ai")),
+        ("fraction_ai_assisted", ov.get("fraction_ai_assisted")),
+        ("fraction_mixed", ov.get("fraction_mixed")),
+        ("fraction_human", ov.get("fraction_human")),
+        ("num_ai_segments", ov.get("num_ai_segments")),
+        ("num_ai_assisted_segments", ov.get("num_ai_assisted_segments")),
+        ("num_human_segments", ov.get("num_human_segments")),
+        ("avg_ai_likelihood", ov.get("avg_ai_likelihood")),
+        ("document_confidence", ov.get("document_confidence")),
+        ("word_count", ov.get("word_count")),
+        ("model_version", ov.get("version")),
+        ("analyzed_at", data.get("timestamp")),
+        ("segment_count", len(windows)),
+        ("source_url", f"https://www.pangram.com/history/{rid}"),
+    ]
+
+    out = [
+        "<!DOCTYPE html>",
+        '<html lang="en"><head><meta charset="utf-8">',
+        f"<title>{html.escape(title)} | Pangram attribution</title>",
+        "<style>body{font:16px/1.5 Georgia,serif;max-width:46em;margin:2em auto;padding:0 1em}"
+        "dl{font:13px/1.4 ui-monospace,monospace;display:grid;grid-template-columns:auto 1fr;gap:0 1em}"
+        "dt{font-weight:bold}dd{margin:0}"
+        "pre.legend{font:13px/1.4 ui-monospace,monospace;background:#f4f4f4;padding:1em;white-space:pre-wrap}"
+        "section{white-space:pre-wrap;border-left:4px solid #bbb;padding:.2em .8em;margin:.6em 0}"
+        "section::before{content:'#' attr(data-index) ' ' attr(data-label) ' (ai_likelihood ' attr(data-ai-likelihood) ', ' attr(data-confidence) ' confidence)';"
+        "display:block;font:12px ui-monospace,monospace;color:#555}"
+        "section[data-label='AI-Generated']{border-color:#d33;background:#fff3f3}"
+        "section[data-label='Human']{border-color:#2a2}"
+        "section[data-label*='Assisted'],section[data-label*='Mixed']{border-color:#d90;background:#fffaf0}"
+        "section.unscored{border-color:#eee}</style>",
+        "</head><body>",
+        f"<h1>{html.escape(title)}</h1>",
+        '<dl id="summary">',
+    ]
+    for k, v in summary_keys:
+        if v is not None:
+            out.append(f"<dt>{k}</dt><dd>{html.escape(fmt(v))}</dd>")
+    out.append("</dl>")
+    out.append('<pre class="legend">' + html.escape(
+        'For agents: the text below is the complete analyzed document, in order.\n'
+        "Each <section> is one Pangram segment. Its attributes carry the classification:\n"
+        "  data-label          Pangram's verdict for the segment (e.g. Human, AI-Generated)\n"
+        "  data-ai-likelihood  0 to 1, Pangram's probability that the segment is AI-written\n"
+        "  data-confidence     Pangram's confidence in the label\n"
+        "  data-edit-level     how heavily AI edited the text, where Pangram reports it\n"
+        "  data-start, data-end  character offsets into the original text\n"
+        'A section with class "unscored" is text Pangram did not place in any segment.'
+    ) + '</pre>')
+    out.append('<main id="text">')
+
+    def unscored(a, b):
+        if b > a and text[a:b].strip():
+            out.append(
+                f'<section class="unscored" data-label="unscored"{attr("data-start", a)}{attr("data-end", b)}>'
+                f"{html.escape(text[a:b])}</section>"
+            )
+
+    pos = 0
+    for w in windows:
+        s, e = w["start_index"], w["end_index"]
+        unscored(pos, s)
+        seg = text[s:e] if text else w.get("text", "")
+        out.append(
+            "<section"
+            + attr("data-index", w.get("window_index"))
+            + attr("data-label", w.get("label"))
+            + attr("data-ai-likelihood", w.get("ai_likelihood"))
+            + attr("data-confidence", w.get("confidence"))
+            + (attr("data-edit-level", w["edit_level"]) if w.get("edit_level") else "")
+            + (attr("data-humanized", "true") if w.get("is_humanized") else "")
+            + attr("data-words", w.get("word_count"))
+            + attr("data-start", s)
+            + attr("data-end", e)
+            + ">"
+            + html.escape(seg)
+            + "</section>"
+        )
+        pos = max(pos, e)
+    unscored(pos, len(text))
+    out.append("</main></body></html>")
+    return "\n".join(out) + "\n"
+
+
+def slug(s):
+    s = re.sub(r"[^\w\- ]+", "", s).strip()
+    return re.sub(r"\s+", " ", s)[:80] or "pangram-report"
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("report", help="a Pangram share link, or the report's id")
+    p.add_argument("-o", "--output", help="output .html path (default: ~/Downloads/<title>.pangram.html)")
+    p.add_argument("--raw", action="store_true", help="also save Pangram's raw JSON beside the HTML")
+    a = p.parse_args()
+
+    rid = report_id(a.report)
+    data = fetch(rid)
+    page = build_html(data, rid)
+
+    path = a.output or os.path.expanduser(
+        f"~/Downloads/{slug(data.get('file_name') or rid)}.pangram.html"
+    )
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(page)
+    if a.raw:
+        with open(re.sub(r"\.html?$", "", path) + ".json", "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+
+    n = len(((data.get("response") or {}).get("overall") or {}).get("windows") or [])
+    print(f"{path}  ({n} segments, {len(data.get('prompt') or ''):,} characters)")
+
+
+if __name__ == "__main__":
+    main()
